@@ -30,6 +30,8 @@ from aiogram.types import (CallbackQuery, ChatJoinRequest, InlineKeyboardButton,
                            Message, MessageOriginChannel)
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 import stripe
+
+import estimator as est
 from aiohttp import web
 from dotenv import load_dotenv
 
@@ -702,7 +704,10 @@ async def on_reload(msg: Message):
     try:
         COURSE = load_course()
         await load_users()
-        await msg.answer(f"Перечитал lessons.json (уроков: {len(COURSE['lessons'])}) и таблицу ({len(USERS)} чел.)")
+        await load_prices()
+        await load_members()
+        await msg.answer(f"Перечитал lessons.json (уроков: {len(COURSE['lessons'])}), таблицу ({len(USERS)} чел.), "
+                         f"базу работ ({len(PRICES.works)} позиций) и участников ({len(MEMBERS)})")
     except Exception as e:
         await msg.answer(f"Ошибка: {html.escape(str(e))}")
 
@@ -743,6 +748,212 @@ async def on_forward(msg: Message):
 async def on_id(msg: Message):
     await msg.answer(f"Твой user_id: <code>{msg.from_user.id}</code>")
 
+# ---------- эстимейтор для участников сообщества ----------
+# Мастер пишет боту «тв 75 на кирпич, смеситель, 2 комода» -> черновик сметы по «Базе работ»,
+# спорные позиции выбирает кнопками, «✅ Готово» -> смета + сообщение клиенту на английском.
+# Доступ: админы, активная подписка Stripe (has_access) или ручной список на листе «Участники».
+PRICES = est.PriceBase()
+MEMBERS: set[str] = set()
+CARTS: dict[int, list[list]] = {}      # uid -> [[work_id, qty], ...] (черновик живёт в памяти сервера)
+ESTIMATE_HELP = ("🧮 <b>Эстимейтор</b>\n\n"
+                 "Напиши одним сообщением, что нужно сделать, через запятую, например:\n"
+                 "<i>повесить тв 75 на кирпич, поменять смеситель, собрать 2 комода</i>\n\n"
+                 "Я найду работы в базе цен и посчитаю смету. Спорное дам выбрать кнопками, "
+                 "количество можно поправить ➕/➖. Цены — только из базы, ничего не выдумываю.\n"
+                 "/smeta — показать текущую смету.")
+
+async def load_prices():
+    data = await sheet_call({"action": "prices"})
+    PRICES.load(data.get("works") or [], data.get("rules") or [])
+    log.info("База работ: %d позиций", len(PRICES.works))
+
+async def load_members():
+    data = await sheet_call({"action": "members"})
+    MEMBERS.clear()
+    MEMBERS.update(str(x).strip() for x in data.get("members") or [] if str(x).strip())
+
+def can_estimate(uid: int) -> bool:
+    return uid in ADMIN_IDS or str(uid) in MEMBERS or has_access(get_user(uid))
+
+def cart_kb(uid: int) -> InlineKeyboardMarkup:
+    rows = []
+    for i, (wid, q) in enumerate(CARTS.get(uid, [])):
+        w = PRICES.works.get(wid)
+        label = (w.name if w else wid)
+        label = (label[:22] + "…") if len(label) > 23 else label
+        rows.append([InlineKeyboardButton(text="➖", callback_data=f"e:dec:{i}"),
+                     InlineKeyboardButton(text=f"{label} ×{q}", callback_data=f"e:noop:{i}"),
+                     InlineKeyboardButton(text="➕", callback_data=f"e:inc:{i}"),
+                     InlineKeyboardButton(text="✖", callback_data=f"e:del:{i}")])
+    if rows:
+        rows.append([InlineKeyboardButton(text="✅ Готово", callback_data="e:done"),
+                     InlineKeyboardButton(text="🗑 Очистить", callback_data="e:clear")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def cart_add(uid: int, wid: str, qty: int):
+    cart = CARTS.setdefault(uid, [])
+    for item in cart:
+        if item[0] == wid:
+            item[1] += qty
+            return
+    cart.append([wid, qty])
+
+async def ensure_prices(msg_or_cb) -> bool:
+    if not PRICES.ready:
+        try:
+            await load_prices()
+        except Exception as e:
+            log.error("База работ не загрузилась: %s", e)
+    if PRICES.ready:
+        return True
+    target = msg_or_cb.message if isinstance(msg_or_cb, CallbackQuery) else msg_or_cb
+    await target.answer("База цен сейчас недоступна 😕 Попробуй через минуту.")
+    return False
+
+@dp.message(Command("smeta", "estimate"))
+async def on_smeta(msg: Message):
+    uid = msg.from_user.id
+    if not can_estimate(uid):
+        await msg.answer("🧮 Эстимейтор доступен участникам сообщества мастеров. Вступить — /join")
+        return
+    if not await ensure_prices(msg):
+        return
+    if CARTS.get(uid):
+        await msg.answer(est.cart_text(PRICES, CARTS[uid]), reply_markup=cart_kb(uid))
+    else:
+        await msg.answer(ESTIMATE_HELP)
+
+@dp.callback_query(F.data.startswith("e:"))
+async def on_estimate_cb(cb: CallbackQuery):
+    uid = cb.from_user.id
+    if not can_estimate(uid):
+        await cb.answer("Эстимейтор доступен участникам сообщества", show_alert=True)
+        return
+    if not await ensure_prices(cb):
+        await cb.answer()
+        return
+    parts = cb.data.split(":")
+    action = parts[1]
+    cart = CARTS.setdefault(uid, [])
+    if action == "a":                                   # выбор варианта: e:a:<id>:<qty>
+        wid, qty = parts[2], int(parts[3]) if len(parts) > 3 else 1
+        if wid in PRICES.works:
+            cart_add(uid, wid, qty)
+            await cb.answer("Добавил")
+            try:
+                await cb.message.edit_text(f"✔️ {html.escape(PRICES.works[wid].name)} ×{qty}")
+            except TelegramBadRequest:
+                pass
+            await cb.message.answer(est.cart_text(PRICES, cart), reply_markup=cart_kb(uid))
+        else:
+            await cb.answer("Позиции уже нет в базе", show_alert=True)
+        return
+    if action == "skip":
+        await cb.answer()
+        try:
+            await cb.message.edit_text(cb.message.html_text + "\n<i>— пропущено</i>")
+        except TelegramBadRequest:
+            pass
+        return
+    if action == "done":
+        if not cart:
+            await cb.answer("Смета пустая", show_alert=True)
+            return
+        await cb.answer()
+        master, client = est.final_text(PRICES, cart)
+        await cb.message.answer(master)
+        await cb.message.answer("✉️ <b>Сообщение клиенту</b> (нажми, чтобы скопировать):\n\n"
+                                f"<code>{html.escape(client, quote=False)}</code>")
+        CARTS.pop(uid, None)
+        try:
+            await cb.message.edit_reply_markup(reply_markup=None)
+        except TelegramBadRequest:
+            pass
+        return
+    if action == "clear":
+        CARTS.pop(uid, None)
+        await cb.answer("Очистил")
+        try:
+            await cb.message.edit_text("🗑 Смета очищена. Напиши новые работы.")
+        except TelegramBadRequest:
+            pass
+        return
+    if action in ("inc", "dec", "del"):
+        i = int(parts[2])
+        if 0 <= i < len(cart):
+            if action == "inc":
+                cart[i][1] += 1
+            elif action == "dec":
+                cart[i][1] -= 1
+            if action == "del" or cart[i][1] <= 0:
+                cart.pop(i)
+        await cb.answer()
+        try:
+            await cb.message.edit_text(est.cart_text(PRICES, cart), reply_markup=cart_kb(uid))
+        except TelegramBadRequest:
+            pass
+        return
+    await cb.answer()
+
+@dp.message(Command("member_add"), is_admin)
+async def on_member_add(msg: Message, command: CommandObject):
+    """/member_add 123456789 Имя — дать доступ к эстимейтору без подписки."""
+    args = (command.args or "").split(maxsplit=1)
+    if not args or not args[0].lstrip("-").isdigit():
+        await msg.answer("Формат: /member_add TELEGRAM_ID Имя\nID человек может узнать командой /id в этом боте.")
+        return
+    await sheet_call({"action": "member_add", "id": args[0], "name": args[1] if len(args) > 1 else "",
+                      "comment": "добавлен вручную"})
+    MEMBERS.add(args[0])
+    await msg.answer(f"✅ Доступ к эстимейтору выдан: {html.escape(args[0])}")
+
+@dp.message(Command("member_del"), is_admin)
+async def on_member_del(msg: Message, command: CommandObject):
+    uid = (command.args or "").strip()
+    if not uid:
+        await msg.answer("Формат: /member_del TELEGRAM_ID")
+        return
+    await sheet_call({"action": "member_del", "id": uid})
+    MEMBERS.discard(uid)
+    await msg.answer(f"Убрал из ручного списка: {html.escape(uid)}\n"
+                     "(если у человека активная подписка Stripe — доступ у него останется)")
+
+@dp.message(Command("members"), is_admin)
+async def on_members(msg: Message):
+    subs = [u for u in USERS.values() if has_access(u)]
+    lines = [f"🧮 Доступ к эстимейтору:",
+             f"• по подписке Stripe: {len(subs)}",
+             f"• ручной список: {len(MEMBERS)} — {', '.join(sorted(MEMBERS)) or '—'}",
+             f"• админы: {len(ADMIN_IDS)}"]
+    await msg.answer("\n".join(lines))
+
+@dp.message(F.text, ~F.text.startswith("/"))
+async def on_estimate_text(msg: Message):
+    """Любой обычный текст от участника = запрос на смету."""
+    uid = msg.from_user.id
+    if not can_estimate(uid):
+        return
+    if not await ensure_prices(msg):
+        return
+    matches = est.analyze(PRICES, msg.text)
+    missing = []
+    for m in matches:
+        if m.work:
+            cart_add(uid, m.work.id, m.qty)
+        elif m.options:
+            kb = [[InlineKeyboardButton(text=f"{w.name[:40]} — {est.money(w.price)}",
+                                        callback_data=f"e:a:{w.id}:{m.qty}")] for w in m.options]
+            kb.append([InlineKeyboardButton(text="Ничего из этого", callback_data="e:skip")])
+            await msg.answer(f"«{html.escape(m.chunk)}» — что именно?" + (f" (×{m.qty})" if m.qty > 1 else ""),
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+        else:
+            missing.append(m.chunk)
+    if missing:
+        await msg.answer("🤷 Не нашёл в базе: " + "; ".join(f"«{html.escape(c)}»" for c in missing) +
+                         "\nОцени сам (почасовая — " + est.money(PRICES.rules.hourly) + "/ч) или напиши иначе.")
+    if CARTS.get(uid):
+        await msg.answer(est.cart_text(PRICES, CARTS[uid]), reply_markup=cart_kb(uid))
+
 # ---------- веб-сервер для Render ----------
 async def tick(request: web.Request):
     if request.query.get("key") != SECRET:
@@ -758,6 +969,11 @@ async def on_startup(app):
     http = aiohttp.ClientSession()
     await load_users()
     BOT_USERNAME = (await bot.get_me()).username
+    for loader in (load_prices, load_members):
+        try:
+            await loader()
+        except Exception as e:
+            log.error("Не загрузилось (%s): %s", loader.__name__, e)
     if PAYMENTS_ON:
         stripe_client = stripe.StripeClient(STRIPE_KEY, http_client=stripe.AIOHTTPClient(), max_network_retries=2)
         log.info("Оплата через Stripe включена (%s)", "test" if "_test_" in STRIPE_KEY else "LIVE")

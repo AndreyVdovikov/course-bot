@@ -79,10 +79,60 @@ function doPost(e) {
       }
       return json_({ok: true});
     }
+    if (req.action === 'prices') {
+      return json_({ok: true, works: table_('Работы'), rules: rows_('Правила')});
+    }
+    if (req.action === 'members') {
+      const sh = memberSheet_();
+      const ids = sh.getLastRow() > 1
+        ? sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues().map(r => String(r[0]).trim()).filter(Boolean)
+        : [];
+      return json_({ok: true, members: ids});
+    }
+    if (req.action === 'member_add') {
+      const sh = memberSheet_();
+      const id = String(req.id).trim();
+      const ids = sh.getRange(1, 1, Math.max(sh.getLastRow(), 1), 1).getValues().map(r => String(r[0]).trim());
+      if (ids.indexOf(id) < 0) sh.appendRow([id, req.name || '', new Date(), req.comment || '']);
+      return json_({ok: true});
+    }
+    if (req.action === 'member_del') {
+      const sh = memberSheet_();
+      const id = String(req.id).trim();
+      const ids = sh.getRange(1, 1, Math.max(sh.getLastRow(), 1), 1).getValues().map(r => String(r[0]).trim());
+      const idx = ids.indexOf(id);
+      if (idx > 0) sh.deleteRow(idx + 1);
+      return json_({ok: true, removed: idx > 0});
+    }
     return json_({ok: false, error: 'unknown action'});
   } finally {
     lock.releaseLock();
   }
+}
+
+/** Лист как массив объектов по заголовкам первой строки (для базы работ). */
+function table_(name) {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  if (!sh) return [];
+  const v = sh.getDataRange().getValues();
+  if (v.length < 2) return [];
+  const head = v[0].map(String);
+  return v.slice(1).filter(r => String(r[0]).trim()).map(r => {
+    const o = {}; head.forEach((h, i) => o[h] = r[i]); return o;
+  });
+}
+
+/** Лист как строки (для правил). */
+function rows_(name) {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  return sh ? sh.getDataRange().getValues() : [];
+}
+
+function memberSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName('Участники');
+  if (!sh) { sh = ss.insertSheet('Участники'); sh.appendRow(['telegram_id', 'Имя', 'Добавлен', 'Комментарий']); }
+  return sh;
 }
 
 /** Будит бота. Вызывается триггером раз в час. */
