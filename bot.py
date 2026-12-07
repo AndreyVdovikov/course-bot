@@ -189,6 +189,9 @@ def source_question() -> str:
     return q + (" — и я пришлю тебе бонус: прайс-лист хендимена в США 🎁" if bonus_ready() else
                 " — это поможет мне делать больше полезного 🙏")
 
+EARLY_SOURCE_QUESTION = ("Если вам не сложно, напишите, откуда узнали про обучение 🙏\n"
+                         "Просто нажмите один вариант — это займёт секунду.")
+
 def source_kb():
     rows, row = [], []
     for key, label in SOURCES:
@@ -342,6 +345,9 @@ async def on_start(msg: Message, command: CommandObject):
         return
     name = html.escape(msg.from_user.first_name or "друг")
     await msg.answer(welcome_text(name), reply_markup=sub_kb())
+    if needs_source_question(u):   # спрашиваем сразу, ещё до подписки — чтобы знать источник у всех
+        await asyncio.sleep(1)
+        await msg.answer(EARLY_SOURCE_QUESTION, reply_markup=source_kb())
 
 @dp.callback_query(F.data == "check_sub")
 async def on_check(cb: CallbackQuery):
@@ -360,6 +366,9 @@ async def on_check(cb: CallbackQuery):
         if needs_source_question(get_user(uid)):
             await asyncio.sleep(2)
             await cb.message.answer(source_question(), reply_markup=source_kb())
+        elif bonus_ready() and get_user(uid).get("source") in dict(SOURCES):
+            await asyncio.sleep(2)   # ответил на вопрос «откуда» ещё до подписки — бонус сейчас
+            await send_source_bonus(uid)
     elif u["paused"]:
         await cb.message.answer(RESUMED)
         await resume_course(uid)
@@ -383,14 +392,17 @@ async def on_source(cb: CallbackQuery):
         await cb.message.edit_text(f"Записал: {labels[key]} 👍")
     except TelegramBadRequest:
         pass
-    if first_answer and bonus_ready():
-        b = COURSE["source_bonus"]
-        try:
-            if b.get("text"):
-                await bot.send_message(uid, b["text"])
-            await bot.copy_message(uid, STORAGE_CHAT_ID, b["source_message_id"], protect_content=PROTECT)
-        except TelegramForbiddenError:
-            await upd(uid, blocked=1)
+    if first_answer and bonus_ready() and u.get("started_at"):   # бонус — только подписавшимся
+        await send_source_bonus(uid)
+
+async def send_source_bonus(uid: int):
+    b = COURSE["source_bonus"]
+    try:
+        if b.get("text"):
+            await bot.send_message(uid, b["text"])
+        await bot.copy_message(uid, STORAGE_CHAT_ID, b["source_message_id"], protect_content=PROTECT)
+    except TelegramForbiddenError:
+        await upd(uid, blocked=1)
 
 @dp.message(Command("lessons"))
 async def on_lessons(msg: Message):
