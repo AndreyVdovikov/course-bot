@@ -943,7 +943,7 @@ async def on_members(msg: Message):
              f"• админы: {len(ADMIN_IDS)}"]
     await msg.answer("\n".join(lines))
 
-@dp.message(F.text, ~F.text.startswith("/"))
+@dp.message(F.chat.type == "private", F.text, ~F.text.startswith("/"))   # только в личке, не в группах
 async def on_estimate_text(msg: Message):
     """Любой обычный текст от участника = запрос на смету."""
     uid = msg.from_user.id
