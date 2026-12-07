@@ -328,6 +328,10 @@ async def on_start(msg: Message, command: CommandObject):
     if command.args == "paid":   # вернулся со страницы оплаты Stripe
         await on_paid_return(msg)
         return
+    if (command.args or "").startswith("join"):   # t.me/bot?start=join — сразу к оплате сообщества
+        await ensure_user(uid, msg.from_user.username, msg.from_user.first_name, clean_source(command.args))
+        await send_checkout(uid, msg.from_user.username, msg.from_user.first_name)
+        return
     u = get_user(uid)
     if not u:
         await add_user(uid, msg.from_user.username, msg.from_user.first_name, clean_source(command.args))
