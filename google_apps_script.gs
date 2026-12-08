@@ -104,6 +104,22 @@ function doPost(e) {
       if (idx > 0) sh.deleteRow(idx + 1);
       return json_({ok: true, removed: idx > 0});
     }
+    if (req.action === 'report_snapshot') {
+      const ss = SpreadsheetApp.getActiveSpreadsheet();
+      let sh = ss.getSheetByName('Отчёты');
+      if (!sh) { sh = ss.insertSheet('Отчёты'); sh.appendRow(['Дата', 'Снимок (JSON)', 'Записан']); sh.setFrozenRows(1); }
+      const n = sh.getLastRow() - 1;
+      const rows = n > 0 ? sh.getRange(2, 1, n, 2).getValues() : [];
+      const last = rows.length ? rows[rows.length - 1] : null;
+      const lastSnap = last ? String(last[1]) : '';
+      if (req.save) {
+        if (last && String(last[0]) === String(req.date)) {
+          return json_({ok: true, already: true, last: lastSnap});
+        }
+        sh.appendRow(["'" + req.date, JSON.stringify(req.snap), new Date()]);
+      }
+      return json_({ok: true, already: false, prev: lastSnap, last: lastSnap});
+    }
     return json_({ok: false, error: 'unknown action'});
   } finally {
     lock.releaseLock();

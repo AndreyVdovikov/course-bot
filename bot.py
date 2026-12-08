@@ -32,6 +32,9 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 import stripe
 
 import estimator as est
+import report as rpt
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from aiohttp import web
 from dotenv import load_dotenv
 
@@ -42,6 +45,8 @@ CHANNEL_ID = os.environ["CHANNEL_ID"]            # @username канала или
 CHANNEL_URL = os.environ["CHANNEL_URL"]          # ссылка для кнопки "Подписаться"
 STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID")   # закрытый канал, где лежат уроки
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
+REPORT_TZ = os.getenv("REPORT_TZ", "America/New_York")      # время Флориды
+REPORT_HOUR = int(os.getenv("REPORT_HOUR", "7"))            # ежедневный отчёт админам после 7:00
 SHEET_URL = os.environ["SHEET_URL"]              # адрес веб-приложения Apps Script
 SECRET = os.environ["SECRET"]                    # общий пароль: таблица, /tick, webhook
 PUBLIC_URL = os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL")  # Render подставляет сам
@@ -292,10 +297,36 @@ async def deliver_due(uid: int):
     except TelegramRetryAfter as e:
         await asyncio.sleep(e.retry_after)
 
+REPORT_SENT_DATES: set[str] = set()     # чтобы в рамках одного запуска не дёргать таблицу лишний раз
+
+async def maybe_daily_report():
+    """Раз в день после REPORT_HOUR по Флориде — отчёт админам. Таблица защищает от повторов после рестартов."""
+    now = datetime.now(ZoneInfo(REPORT_TZ))
+    today = now.strftime("%Y-%m-%d")
+    if now.hour < REPORT_HOUR or today in REPORT_SENT_DATES or not ADMIN_IDS:
+        return
+    n = len(COURSE["lessons"])
+    snap = rpt.snapshot(list(USERS.values()), n)
+    res = await sheet_call({"action": "report_snapshot", "date": today, "snap": snap, "save": True})
+    REPORT_SENT_DATES.add(today)
+    if res.get("already"):
+        return                              # сегодня уже отправляли (до перезапуска сервера)
+    prev = json.loads(res["prev"]) if res.get("prev") else None
+    text, _ = rpt.report_text(list(USERS.values()), n, prev, REPORT_TZ, "Отчёт бота за сутки")
+    for aid in ADMIN_IDS:
+        try:
+            await bot.send_message(aid, text)
+        except Exception as e:
+            log.error("Отчёт админу %s не ушёл: %s", aid, e)
+
 async def deliver_all():
     if deliver_lock.locked():
         return
     async with deliver_lock:
+        try:
+            await maybe_daily_report()
+        except Exception:
+            log.exception("Ежедневный отчёт не собрался")
         for uid in list(USERS):
             try:
                 await remind_due(uid)
@@ -713,6 +744,15 @@ async def on_stats(msg: Message):
         lines.append(f"  {src}: {len(group)} → {st} → {of}")
     lines.append("\nПолный список — в Google Таблице.")
     await msg.answer("\n".join(lines))
+
+@dp.message(Command("report"), is_admin)
+async def on_report(msg: Message):
+    """Отчёт прямо сейчас: изменения с последнего утреннего отчёта."""
+    res = await sheet_call({"action": "report_snapshot", "date": "", "save": False})
+    last = json.loads(res["last"]) if res.get("last") else None
+    text, _ = rpt.report_text(list(USERS.values()), len(COURSE["lessons"]), last, REPORT_TZ,
+                              "Отчёт с последнего утреннего" if last else "Отчёт за последние 24 часа")
+    await msg.answer(text)
 
 @dp.message(Command("reload"), is_admin)
 async def on_reload(msg: Message):
