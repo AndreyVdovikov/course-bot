@@ -120,6 +120,23 @@ function doPost(e) {
       }
       return json_({ok: true, already: false, prev: lastSnap, last: lastSnap});
     }
+    if (req.action === 'groups' || req.action === 'group_add' || req.action === 'group_del') {
+      const ss = SpreadsheetApp.getActiveSpreadsheet();
+      let sh = ss.getSheetByName('Группы');
+      if (!sh) { sh = ss.insertSheet('Группы'); sh.appendRow(['ID чата', 'Название', 'Добавлена']); sh.setFrozenRows(1); }
+      const n = sh.getLastRow() - 1;
+      const rows = n > 0 ? sh.getRange(2, 1, n, 2).getValues() : [];
+      const idx = rows.findIndex(r => String(r[0]) === String(req.id));
+      if (req.action === 'group_add') {
+        if (idx >= 0) sh.getRange(idx + 2, 2).setValue(req.title || '');
+        else sh.appendRow(["'" + req.id, req.title || '', new Date()]);
+      } else if (req.action === 'group_del') {
+        if (idx >= 0) sh.deleteRow(idx + 2);
+      }
+      const now = sh.getLastRow() - 1;
+      const all = now > 0 ? sh.getRange(2, 1, now, 2).getValues() : [];
+      return json_({ok: true, groups: all.filter(r => r[0] !== '').map(r => ({id: String(r[0]), title: String(r[1])}))});
+    }
     return json_({ok: false, error: 'unknown action'});
   } finally {
     lock.releaseLock();

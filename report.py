@@ -62,8 +62,12 @@ def _delta(cur: int, prev: dict | None, key: str) -> str:
     return f"  ({'+' if d > 0 else ''}{d})" if d else "  (без изменений)"
 
 
-def report_text(users: list[dict], n_lessons: int, prev: dict | None, tz: str, title: str) -> tuple[str, dict]:
+def report_text(users: list[dict], n_lessons: int, prev: dict | None, tz: str, title: str,
+                chats: list[tuple[str, str, int]] | None = None) -> tuple[str, dict]:
+    """chats — подписчики Telegram: [(ключ, название, число)], ключ вида "chat:-100…"."""
     cur = snapshot(users, n_lessons)
+    for key, _, cnt in chats or []:
+        cur[key] = cnt
     z = ZoneInfo(tz)
     now = datetime.now(z)
     since = int(prev["ts"]) if prev and prev.get("ts") else cur["ts"] - 24 * 3600
@@ -90,6 +94,11 @@ def report_text(users: list[dict], n_lessons: int, prev: dict | None, tz: str, t
     out.append("<b>Сейчас всего</b>" + (" (изменение с прошлого отчёта):" if prev else ":"))
     for key, label in LABELS:
         out.append(f"{label}: <b>{cur[key]}</b>{_delta(cur[key], prev, key)}")
+
+    if chats:
+        out.append("\n<b>Telegram:</b>")
+        for key, label, cnt in chats:
+            out.append(f"{label}: <b>{cnt}</b>{_delta(cnt, prev, key)}")
 
     # прогресс по урокам у тех, кто учится
     learning = [u for u in users if u.get("started_at") and not u.get("blocked") and not u.get("paused")

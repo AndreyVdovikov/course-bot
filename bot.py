@@ -297,6 +297,26 @@ async def deliver_due(uid: int):
     except TelegramRetryAfter as e:
         await asyncio.sleep(e.retry_after)
 
+REPORT_GROUPS: dict[str, str] = {}      # чаты для отчёта (id → название), вкладка «Группы» в таблице
+
+async def load_groups():
+    data = await sheet_call({"action": "groups"})
+    REPORT_GROUPS.clear()
+    for g in data.get("groups", []):
+        REPORT_GROUPS[str(g["id"])] = g.get("title") or str(g["id"])
+
+async def chat_counts() -> list[tuple[str, str, int]]:
+    """Сколько людей в канале и в отслеживаемых группах. Ошибку по одному чату пропускаем."""
+    targets = [(str(CHANNEL_ID), "📢 Подписчиков в канале")]
+    targets += [(cid, f"💬 В группе «{html.escape(t)}»") for cid, t in REPORT_GROUPS.items() if cid != str(CHANNEL_ID)]
+    out = []
+    for cid, label in targets:
+        try:
+            out.append((f"chat:{cid}", label, await bot.get_chat_member_count(cid)))
+        except Exception as e:
+            log.warning("Не посчитал участников %s: %s", cid, e)
+    return out
+
 REPORT_SENT_DATES: set[str] = set()     # чтобы в рамках одного запуска не дёргать таблицу лишний раз
 
 async def maybe_daily_report():
@@ -306,13 +326,15 @@ async def maybe_daily_report():
     if now.hour < REPORT_HOUR or today in REPORT_SENT_DATES or not ADMIN_IDS:
         return
     n = len(COURSE["lessons"])
+    chats = await chat_counts()
     snap = rpt.snapshot(list(USERS.values()), n)
+    snap.update({k: c for k, _, c in chats})
     res = await sheet_call({"action": "report_snapshot", "date": today, "snap": snap, "save": True})
     REPORT_SENT_DATES.add(today)
     if res.get("already"):
         return                              # сегодня уже отправляли (до перезапуска сервера)
     prev = json.loads(res["prev"]) if res.get("prev") else None
-    text, _ = rpt.report_text(list(USERS.values()), n, prev, REPORT_TZ, "Отчёт бота за сутки")
+    text, _ = rpt.report_text(list(USERS.values()), n, prev, REPORT_TZ, "Отчёт бота за сутки", chats)
     for aid in ADMIN_IDS:
         try:
             await bot.send_message(aid, text)
@@ -751,8 +773,25 @@ async def on_report(msg: Message):
     res = await sheet_call({"action": "report_snapshot", "date": "", "save": False})
     last = json.loads(res["last"]) if res.get("last") else None
     text, _ = rpt.report_text(list(USERS.values()), len(COURSE["lessons"]), last, REPORT_TZ,
-                              "Отчёт с последнего утреннего" if last else "Отчёт за последние 24 часа")
+                              "Отчёт с последнего утреннего" if last else "Отчёт за последние 24 часа",
+                              await chat_counts())
     await msg.answer(text)
+
+@dp.message(Command("track"), is_admin, F.chat.type.in_({"group", "supergroup"}))
+async def on_track(msg: Message):
+    """Написать /track в группе — бот будет считать её участников в утреннем отчёте."""
+    cid, title = str(msg.chat.id), msg.chat.title or str(msg.chat.id)
+    await sheet_call({"action": "group_add", "id": cid, "title": title})
+    REPORT_GROUPS[cid] = title
+    n = await bot.get_chat_member_count(cid)
+    await msg.answer(f"Ок, считаю участников этой группы в утреннем отчёте. Сейчас: {n}.")
+
+@dp.message(Command("untrack"), is_admin, F.chat.type.in_({"group", "supergroup"}))
+async def on_untrack(msg: Message):
+    cid = str(msg.chat.id)
+    await sheet_call({"action": "group_del", "id": cid})
+    REPORT_GROUPS.pop(cid, None)
+    await msg.answer("Ок, эту группу больше не считаю.")
 
 @dp.message(Command("reload"), is_admin)
 async def on_reload(msg: Message):
@@ -1025,7 +1064,7 @@ async def on_startup(app):
     http = aiohttp.ClientSession()
     await load_users()
     BOT_USERNAME = (await bot.get_me()).username
-    for loader in (load_prices, load_members):
+    for loader in (load_prices, load_members, load_groups):
         try:
             await loader()
         except Exception as e:
