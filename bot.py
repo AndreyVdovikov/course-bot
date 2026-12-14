@@ -46,7 +46,9 @@ CHANNEL_URL = os.environ["CHANNEL_URL"]          # ссылка для кноп�
 STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID")   # закрытый канал, где лежат уроки
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
 REPORT_TZ = os.getenv("REPORT_TZ", "America/New_York")      # время Флориды
-REPORT_HOUR = int(os.getenv("REPORT_HOUR", "7"))            # ежедневный отчёт админам после 7:00
+REPORT_HOUR = int(os.getenv("REPORT_HOUR", "7"))
+REVIEW_AFTER_H = float(os.getenv("REVIEW_AFTER_HOURS", "48"))   # через сколько после оффера просить отзыв
+REVIEW_EMAIL = os.getenv("REVIEW_EMAIL", "vdovikov001@gmail.com")            # ежедневный отчёт админам после 7:00
 SHEET_URL = os.environ["SHEET_URL"]              # адрес веб-приложения Apps Script
 SECRET = os.environ["SECRET"]                    # общий пароль: таблица, /tick, webhook
 PUBLIC_URL = os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL")  # Render подставляет сам
@@ -341,6 +343,86 @@ async def maybe_daily_report():
         except Exception as e:
             log.error("Отчёт админу %s не ушёл: %s", aid, e)
 
+# ---------- Поздравление с окончанием курса и просьба об отзыве ----------
+# offer_sent: 0 — оффер не отправлен, 1 — оффер отправлен, 2 — после него уже попросили отзыв.
+REVIEW_TEXT = (
+    "🎉 Поздравляю, {name}! Ты прошёл бесплатный курс по хендимен-бизнесу в США.\n\n"
+    "У меня к тебе просьба. Поделись, пожалуйста, впечатлениями, это пара минут:\n"
+    "• Понравился ли курс?\n"
+    "• Чего не хватило, что стоит добавить?\n"
+    "• Есть ли уже результаты: первые клиенты, заказы, первые деньги?\n\n"
+    "Нажми «✍️ Написать отзыв» и ответь прямо здесь, текстом или голосовым. "
+    "Если удобнее по почте — {email}"
+)
+REVIEW_PITCH = (
+    "\n\n<b>И напомню:</b> курс — это только старт. Дальше всё решают реклама и система, "
+    "и этим мы занимаемся в закрытом сообществе мастеров:\n"
+    "• показываю, как настроить рекламу в Facebook и не сливать бюджет. "
+    "Это сэкономит тебе кучу денег на старте\n"
+    "• каждую неделю эфиры и разборы: консультирую участников по их текущим заказам, ценам и клиентам\n"
+    "• чат мастеров, которые уже работают в США\n\n"
+    "Стоимость — $50 в месяц, отменить можно в любой момент. Это меньше, чем один заказ.\n\n"
+    "Не теряй время на ошибки, которые я уже прошёл. Хочешь вырасти в результатах — вливайся 👇"
+)
+REVIEW_WAIT: dict[int, float] = {}       # кто нажал «Написать отзыв» → когда
+
+def review_kb(pitch: bool):
+    rows = [[InlineKeyboardButton(text="✍️ Написать отзыв", callback_data="review")]]
+    if pitch:
+        o = COURSE["final_offer"]
+        rows.append([InlineKeyboardButton(text="🔥 Вступить в сообщество", callback_data="join")] if PAYMENTS_ON
+                    else [InlineKeyboardButton(text="🔥 Вступить в сообщество", url=o["button_url"])])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+async def review_due(uid: int):
+    u = get_user(uid)
+    if not u or u["blocked"] or u["offer_sent"] != 1 or not u["started_at"]:
+        return
+    if u["started_at"] + (offer_delay_hours() + REVIEW_AFTER_H) * 3600 > time.time():
+        return
+    name = html.escape(u.get("first_name") or "друг")
+    try:
+        pitch = not has_access(u)          # уже платящим не продаём
+        text = REVIEW_TEXT.format(name=name, email=REVIEW_EMAIL) + (REVIEW_PITCH if pitch else "")
+        await bot.send_message(uid, text, reply_markup=review_kb(pitch))
+        await upd(uid, offer_sent=2)
+    except TelegramForbiddenError:
+        await upd(uid, blocked=1)
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(e.retry_after)
+
+@dp.callback_query(F.data == "review")
+async def on_review_btn(cb: CallbackQuery):
+    REVIEW_WAIT[cb.from_user.id] = time.time()
+    await cb.answer()
+    await cb.message.answer("Напиши свой отзыв одним сообщением (можно голосовым) — я сразу передам его Андрею 🙏")
+
+def is_review(msg: Message) -> bool:
+    """Ответ на просьбу об отзыве: после кнопки (в течение суток) или реплаем на само сообщение."""
+    if msg.chat.type != "private" or (msg.text or "").startswith("/"):
+        return False
+    t = REVIEW_WAIT.get(msg.from_user.id)
+    if t and time.time() - t < 24 * 3600:
+        return True
+    r = msg.reply_to_message
+    return bool(r and r.from_user and r.from_user.is_bot and "поделишься впечатлениями" in (r.text or ""))
+
+@dp.message(is_review)
+async def on_review(msg: Message):
+    REVIEW_WAIT.pop(msg.from_user.id, None)
+    u = get_user(msg.from_user.id) or {}
+    who = html.escape(msg.from_user.full_name or "")
+    if msg.from_user.username:
+        who += f" (@{html.escape(msg.from_user.username)})"
+    src = html.escape(u.get("source") or "direct")
+    for aid in ADMIN_IDS:
+        try:
+            await bot.send_message(aid, f"⭐️ <b>Отзыв о курсе</b>\nОт: {who}, id <code>{msg.from_user.id}</code>, пришёл из: {src}")
+            await bot.copy_message(aid, msg.chat.id, msg.message_id)
+        except Exception as e:
+            log.error("Отзыв админу %s не ушёл: %s", aid, e)
+    await msg.answer("Спасибо огромное! Передал Андрею 🙌")
+
 async def deliver_all():
     if deliver_lock.locked():
         return
@@ -353,6 +435,7 @@ async def deliver_all():
             try:
                 await remind_due(uid)
                 await deliver_due(uid)
+                await review_due(uid)
             except Exception:
                 log.exception("Ошибка при отправке пользователю %s", uid)
             await asyncio.sleep(0.05)
